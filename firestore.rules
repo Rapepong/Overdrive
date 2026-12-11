@@ -1,0 +1,87 @@
+rules_version = '2';
+
+// Firestore Security Rules for ShareFlow
+// Paste into Firebase Console > Firestore Database > Rules, then Publish.
+//
+// IMPORTANT: replace ADMIN_UID below with the admin's User UID
+// (Firebase Console > Authentication > Users > "User UID" column).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAdmin() {
+      return request.auth != null && request.auth.uid == 'ADMIN_UID';
+    }
+
+    // Must match app.js: MAX_FILE_SIZE = 5 MB, CHUNK_SIZE = 900 KB -> at most 6 chunks
+    function maxChunkBytes() { return 921600; }
+    function maxFileBytes()  { return 5242880; }
+    function maxChunks()     { return 6; }
+
+    function chunkPath(fileId, i) {
+      return /databases/$(database)/documents/shares/$(fileId + '_chunk_' + string(i));
+    }
+
+    // Text post: { type, content, timestamp }
+    function isValidText(d) {
+      return d.keys().hasOnly(['type', 'content', 'timestamp'])
+        && d.keys().hasAll(['type', 'content', 'timestamp'])
+        && d.type == 'text'
+        && d.content is string
+        && d.content.size() > 0
+        && d.content.size() <= 10000
+        && d.timestamp == request.time;
+    }
+
+    // One piece of a file: doc id "<fileId>_chunk_<index>", { type, parent, index, data }
+    function isValidChunk(docId, d) {
+      return d.keys().hasOnly(['type', 'parent', 'index', 'data'])
+        && d.keys().hasAll(['type', 'parent', 'index', 'data'])
+        && d.type == 'chunk'
+        && d.parent is string
+        && d.parent.matches('^[A-Za-z0-9]{20}$')
+        && d.index is int
+        && d.index >= 0
+        && d.index < maxChunks()
+        && docId == d.parent + '_chunk_' + string(d.index)
+        && d.data is bytes
+        && d.data.size() > 0
+        && d.data.size() <= maxChunkBytes();
+    }
+
+    // File/image entry shown in the feed. Written last, so its first and
+    // last chunks must already exist (no fake entries without data).
+    function isValidFileMeta(docId, d) {
+      return docId.matches('^[A-Za-z0-9]{20}$')
+        && d.keys().hasOnly(['type', 'name', 'mimeType', 'size', 'chunkCount', 'storage', 'timestamp'])
+        && d.keys().hasAll(['type', 'name', 'mimeType', 'size', 'chunkCount', 'storage', 'timestamp'])
+        && d.type in ['image', 'file']
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 200
+        && d.mimeType is string && d.mimeType.size() <= 100
+        && (d.type != 'image' || d.mimeType.matches('^image/.*'))
+        && d.size is int && d.size >= 0 && d.size <= maxFileBytes()
+        && d.chunkCount is int && d.chunkCount >= 1 && d.chunkCount <= maxChunks()
+        && d.storage == 'firestore'
+        && d.timestamp == request.time
+        && exists(chunkPath(docId, 0))
+        && exists(chunkPath(docId, d.chunkCount - 1));
+    }
+
+    match /shares/{docId} {
+      allow read: if true;
+
+      allow create: if isValidText(request.resource.data)
+        || isValidChunk(docId, request.resource.data)
+        || isValidFileMeta(docId, request.resource.data);
+
+      // Nobody may edit existing posts; only the admin may delete
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Everything else stays closed
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

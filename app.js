@@ -1,7 +1,7 @@
 // Import Firebase SDKs
 import { initializeApp } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-app.js";
-import { getFirestore, collection, addDoc, onSnapshot, query, orderBy, deleteDoc, doc, serverTimestamp } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore.js";
-import { getStorage, ref, uploadBytes, getDownloadURL, deleteObject, uploadBytesResumable } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-storage.js";
+import { getFirestore, collection, addDoc, setDoc, getDoc, onSnapshot, query, orderBy, deleteDoc, doc, serverTimestamp, Bytes } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore.js";
+import { getStorage, ref, deleteObject } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-storage.js";
 import { getAuth, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-auth.js";
 
 // --- CONFIGURATION ---
@@ -23,6 +23,14 @@ const storage = getStorage(app);
 const auth = getAuth(app);
 const sharesCollection = collection(db, "shares");
 
+// Files are stored inside Firestore (Firebase Storage is not enabled on this project).
+// Each file is split into binary chunks saved as docs "<fileId>_chunk_<i>" in the "shares"
+// collection. Chunk docs have no "timestamp" field, so the feed query (orderBy timestamp) skips them.
+const MAX_FILE_SIZE = 5 * 1024 * 1024;   // 5 MB per file
+const CHUNK_SIZE = 900 * 1024;           // keep each doc under Firestore's 1 MiB limit
+const chunkId = (fileId, i) => `${fileId}_chunk_${i}`;
+const blobUrlCache = new Map();          // fileId -> object URL (avoid refetching on every snapshot)
+
 // --- UI ELEMENTS ---
 const fileUploadArea = document.getElementById('file-upload-area');
 const textUploadArea = document.getElementById('text-upload-area');
@@ -33,6 +41,11 @@ const uploadProgress = document.getElementById('uploadProgress');
 const progressBar = uploadProgress.querySelector('.fill');
 const feedContainer = document.getElementById('feed');
 const dropZone = document.getElementById('drop-zone');
+const dropLabel = document.getElementById('drop-label');
+const defaultDropLabel = dropLabel.innerHTML;
+const showSelectedFile = (name) => {
+    dropLabel.innerHTML = `<i class="fa-solid fa-check-circle" style="color: #22c55e"></i><p>${escapeHtml(name)}</p>`;
+};
 
 let currentTab = 'file';
 
@@ -56,7 +69,7 @@ window.switchTab = (tab) => {
 dropZone.addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', () => {
     if (fileInput.files.length > 0) {
-        dropZone.innerHTML = `<i class="fa-solid fa-check-circle" style="color: #22c55e"></i><p>${fileInput.files[0].name}</p>`;
+        showSelectedFile(fileInput.files[0].name);
     }
 });
 
@@ -71,7 +84,7 @@ dropZone.addEventListener('drop', (e) => {
     dropZone.classList.remove('dragover');
     if (e.dataTransfer.files.length) {
         fileInput.files = e.dataTransfer.files;
-        dropZone.innerHTML = `<i class="fa-solid fa-check-circle" style="color: #22c55e"></i><p>${fileInput.files[0].name}</p>`;
+        showSelectedFile(fileInput.files[0].name);
     }
 });
 
@@ -91,57 +104,23 @@ uploadBtn.addEventListener('click', () => { // Remove async here, handled in cal
             return;
         }
 
-        // Upload to Storage (Resumable)
-        const storageRef = ref(storage, `uploads/${Date.now()}_${file.name}`);
-        const uploadTask = uploadBytesResumable(storageRef, file);
+        if (file.size > MAX_FILE_SIZE) {
+            alert(`File is too large (${(file.size / 1048576).toFixed(1)} MB). Maximum is 5 MB.`);
+            resetUploadUI();
+            return;
+        }
 
-        uploadTask.on('state_changed',
-            (snapshot) => {
-                // Observe state change events such as progress, pause, and resume
-                const progress = (snapshot.bytesTransferred / snapshot.totalBytes) * 100;
-                console.log('Upload is ' + progress + '% done');
-                progressBar.style.width = progress + '%';
-                progressBar.innerText = Math.round(progress) + '%';
-                progressBar.style.textAlign = 'center';
-                progressBar.style.color = 'white';
-            },
-            (error) => {
-                // Handle unsuccessful uploads
+        uploadFileToFirestore(file)
+            .then(() => finishUpload("File uploaded successfully!"))
+            .catch((error) => {
                 console.error("Upload failed:", error);
                 let msg = "Upload failed: " + error.message;
-                if (error.code === 'storage/unauthorized') {
-                    msg = "Permission Denied: Please check your Firebase Storage Rules. You might need to allow Public Read/Write.";
-                } else if (error.code === 'storage/canceled') {
-                    msg = "Upload canceled.";
-                } else if (error.code === 'storage/unknown') {
-                    msg = "Unknown error occurred, inspect error.serverResponse";
+                if (error.code === 'permission-denied') {
+                    msg = "Permission Denied: Firestore Rules must allow create on shares/{docId}.";
                 }
                 alert(msg);
                 resetUploadUI();
-            },
-            async () => {
-                // Handle successful uploads on complete
-                try {
-                    const url = await getDownloadURL(uploadTask.snapshot.ref);
-
-                    // Save Metadata to Firestore
-                    await addDoc(sharesCollection, {
-                        type: file.type.startsWith('image/') ? 'image' : 'file',
-                        name: file.name,
-                        content: url,
-                        storagePath: storageRef.fullPath,
-                        timestamp: serverTimestamp()
-                    });
-
-                    // Success UI
-                    finishUpload("File uploaded successfully!");
-                } catch (fsError) {
-                    console.error("Firestore Save Error:", fsError);
-                    alert("File uploaded but failed to save metadata: " + fsError.message);
-                    resetUploadUI();
-                }
-            }
-        );
+            });
 
     } else {
         // Text Upload (Keep as async/await since it's fast)
@@ -168,6 +147,76 @@ uploadBtn.addEventListener('click', () => { // Remove async here, handled in cal
     }
 });
 
+function setProgress(percent) {
+    progressBar.style.width = percent + '%';
+    progressBar.innerText = Math.round(percent) + '%';
+    progressBar.style.textAlign = 'center';
+    progressBar.style.color = 'white';
+}
+
+// Upload: write all chunks first, then the visible metadata doc last,
+// so a failed upload never leaves a broken item in the feed.
+async function uploadFileToFirestore(file) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const chunkCount = Math.max(1, Math.ceil(bytes.length / CHUNK_SIZE));
+    const metaRef = doc(sharesCollection); // pre-generate the id
+    const fileId = metaRef.id;
+
+    for (let i = 0; i < chunkCount; i++) {
+        const part = bytes.subarray(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+        await setDoc(doc(db, "shares", chunkId(fileId, i)), {
+            type: 'chunk',
+            parent: fileId,
+            index: i,
+            data: Bytes.fromUint8Array(part)
+        });
+        setProgress(((i + 1) / (chunkCount + 1)) * 100);
+    }
+
+    await setDoc(metaRef, {
+        type: file.type.startsWith('image/') ? 'image' : 'file',
+        name: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        size: file.size,
+        chunkCount,
+        storage: 'firestore',
+        timestamp: serverTimestamp()
+    });
+}
+
+// Download: read the chunks back and rebuild the file as a Blob URL
+async function getFileUrl(fileId, data) {
+    if (blobUrlCache.has(fileId)) return blobUrlCache.get(fileId);
+    const parts = [];
+    for (let i = 0; i < data.chunkCount; i++) {
+        const snap = await getDoc(doc(db, "shares", chunkId(fileId, i)));
+        if (!snap.exists()) throw new Error("File data is missing.");
+        parts.push(snap.data().data.toUint8Array());
+    }
+    const url = URL.createObjectURL(new Blob(parts, { type: data.mimeType }));
+    blobUrlCache.set(fileId, url);
+    return url;
+}
+
+window.downloadShare = async (fileId, el) => {
+    const data = shareMeta.get(fileId);
+    if (!data) return;
+    try {
+        el.style.opacity = '0.5';
+        const url = await getFileUrl(fileId, data);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = data.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+    } catch (error) {
+        alert("Download failed: " + error.message);
+    } finally {
+        el.style.opacity = '';
+    }
+};
+
 function resetUploadUI() {
     uploadBtn.disabled = false;
     uploadProgress.classList.add('hidden');
@@ -184,16 +233,13 @@ function finishUpload(message) {
         textInput.value = '';
 
         if (currentTab === 'file') {
-            dropZone.innerHTML = `<i class="fa-solid fa-cloud-arrow-up"></i><p>Drag & Drop or Click to Upload</p><span class="file-types">Supports: PDF, PNG, JPG, GIF</span><input type="file" id="fileElement" accept="image/*,.pdf" hidden>`;
-            // Re-bind listener since we overwrote HTML
-            document.getElementById('fileElement').addEventListener('change', () => {
-                dropZone.innerHTML = `<i class="fa-solid fa-check-circle" style="color: #22c55e"></i><p>${document.getElementById('fileElement').files[0].name}</p>`;
-            });
+            dropLabel.innerHTML = defaultDropLabel;
         }
     }, 500);
 }
 
 // Real-time Feed
+const shareMeta = new Map(); // fileId -> metadata of Firestore-stored files
 const q = query(sharesCollection, orderBy("timestamp", "desc"));
 const unsubscribe = onSnapshot(q, (snapshot) => {
     feedContainer.innerHTML = ''; // Clear current feed
@@ -220,15 +266,23 @@ const unsubscribe = onSnapshot(q, (snapshot) => {
         }
 
         let contentHtml = '';
-        if (data.type === 'image') {
-            contentHtml = `<img src="${data.content}" class="feed-image" onclick="window.open('${data.content}', '_blank')">`;
+        const inFirestore = data.storage === 'firestore';
+        if (inFirestore) shareMeta.set(doc.id, data);
+
+        if (data.type === 'image' && inFirestore) {
+            contentHtml = `<img class="feed-image" data-file-id="${doc.id}" alt="${escapeHtml(data.name)}" onclick="downloadShare('${doc.id}', this)">`;
+        } else if (data.type === 'image') {
+            contentHtml = `<img src="${escapeHtml(data.content)}" class="feed-image" onclick="window.open(this.src, '_blank')">`;
         } else if (data.type === 'file') {
+            const href = inFirestore ? '#' : escapeHtml(data.content);
+            const click = inFirestore ? `onclick="event.preventDefault(); downloadShare('${doc.id}', this)"` : 'target="_blank"';
+            const sizeText = data.size ? ` (${(data.size / 1048576).toFixed(2)} MB)` : '';
             contentHtml = `
-                <a href="${data.content}" target="_blank" class="feed-file">
+                <a href="${href}" ${click} class="feed-file">
                     <i class="fa-solid fa-file-pdf fa-2x"></i>
                     <div>
-                        <p>${data.name}</p>
-                        <small>Click to Download</small>
+                        <p>${escapeHtml(data.name)}</p>
+                        <small>Click to Download${sizeText}</small>
                     </div>
                 </a>`;
         } else {
@@ -247,6 +301,14 @@ const unsubscribe = onSnapshot(q, (snapshot) => {
             </div>
         `;
         feedContainer.appendChild(card);
+
+        // Load Firestore-stored images (cached, so re-renders don't refetch)
+        const img = card.querySelector('img[data-file-id]');
+        if (img) {
+            getFileUrl(doc.id, data)
+                .then(url => { img.src = url; })
+                .catch(err => console.error("Image load failed:", err));
+        }
     });
 }, (error) => {
     console.error("Error fetching data:", error);
@@ -290,6 +352,12 @@ window.closeModal = () => {
 // Helper to perform delete
 async function performDelete(id, storagePath) {
     try {
+        const meta = shareMeta.get(id);
+        if (meta && meta.chunkCount) {
+            for (let i = 0; i < meta.chunkCount; i++) {
+                await deleteDoc(doc(db, "shares", chunkId(id, i)));
+            }
+        }
         await deleteDoc(doc(db, "shares", id));
         if (storagePath) {
             const fileRef = ref(storage, storagePath);

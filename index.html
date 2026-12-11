@@ -36,9 +36,11 @@
 
                 <div id="file-upload-area" class="upload-area">
                     <div class="drop-zone" id="drop-zone">
-                        <i class="fa-solid fa-cloud-arrow-up"></i>
-                        <p>Drag & Drop or Click to Upload</p>
-                        <span class="file-types">Supports: PDF, PNG, JPG, GIF</span>
+                        <div id="drop-label">
+                            <i class="fa-solid fa-cloud-arrow-up"></i>
+                            <p>Drag & Drop or Click to Upload</p>
+                            <span class="file-types">Supports: PDF, PNG, JPG, GIF (max 5 MB)</span>
+                        </div>
                         <input type="file" id="fileElement" accept="image/*,.pdf" hidden>
                     </div>
                 </div>
